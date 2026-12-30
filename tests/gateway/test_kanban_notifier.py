@@ -12,6 +12,37 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
 
 
+def test_quota_pause_is_passive_per_event_and_format_failure_is_local(tmp_path, monkeypatch):
+    from gateway import kanban_watchers_notifier as notifier
+
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "quota.db"))
+    kb.init_db()
+    adapter = RecordingAdapter()
+    with kbc.connect_closing() as conn:
+        a, b = [kb.create_task(conn, title=name, assignee="worker") for name in ("Alpha", "Beta")]
+        for task in (a, b):
+            kbn.add_notify_sub(conn, task_id=task, platform="telegram", chat_id="123",
+                               thread_id="45", delivery_mode="notify+wake")
+        wall = dict(rate_limit_provider="openai-codex", failure_reason="billing", quota_resets_at=2051222400)
+        kb._append_event(conn, b, "rate_limited", wall)
+        asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+        kb._append_event(conn, b, "claimed", {})
+        kb._append_event(conn, a, "rate_limited", wall)
+        kb._append_event(conn, b, "rate_limited", dict(wall, failure_reason="transport_error"))
+        asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+        assert len(adapter.sent) == 2 and not adapter.handled
+        assert b in adapter.sent[0]["text"] and "Alpha" in adapter.sent[1]["text"]
+        assert "2035-" not in adapter.sent[0]["text"] and "automatically" in adapter.sent[0]["text"]
+        kb._append_event(conn, a, "rate_limited", wall)
+        kb.complete_task(conn, b, summary="sibling")
+        def fail(ev, n):
+            raise ValueError("bad quota message")
+        monkeypatch.setitem(notifier._EVENT_FORMATTERS, "rate_limited", fail)
+        asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+        assert len(adapter.sent) == 3 and "sibling" in adapter.sent[-1]["text"]
+        assert len(adapter.handled) == 1
+
+
 class RecordingAdapter:
     def __init__(self):
         self.sent = []
