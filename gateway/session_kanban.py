@@ -298,6 +298,31 @@ def _credential_failure_meta(exc):
     return None, None
 
 
+def _quota_reset(agent, provider, model, last_reset):
+    """The last failed credential need not be the first one back in rotation."""
+    import math
+    import time
+    try:
+        pool = getattr(agent, '_credential_pool', None)
+        endpoint = getattr(agent, 'base_url', None)
+        if pool is None or not model or not endpoint:
+            return last_reset
+        from agent.credential_pool import credential_pool_entry_serves_endpoint, credential_pool_matches_provider
+        if not credential_pool_matches_provider(pool, provider, base_url=endpoint):
+            return last_reset
+        # next_available_at falls back to the whole pool when no row serves this endpoint.
+        if not any(credential_pool_entry_serves_endpoint(row, endpoint) for row in pool.entries()):
+            return last_reset
+        first = pool.next_available_at(model=model, endpoint_url=endpoint)
+        now = time.time()
+        if isinstance(first, (int, float)) and math.isfinite(first) and first > now:
+            return last_reset if last_reset is not None and now < last_reset < first else first
+    except Exception:
+        # Optional pool metadata must never prevent recording the worker's exit.
+        pass
+    return last_reset
+
+
 def _run_worker_turns(agent, frame, history):
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
@@ -349,6 +374,10 @@ def _run_worker_turns(agent, frame, history):
             failure_reason, failure_resets_at = _credential_failure_meta(exc)
         raise
     finally:
+        if failure_reason in ('rate_limit', 'upstream_rate_limit', 'billing'):
+            from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
+            if code == KANBAN_RATE_LIMIT_EXIT_CODE:
+                failure_resets_at = _quota_reset(agent, provider, model, failure_resets_at)
         _record_worker_result(
             context, code, last_output, steer,
             failure_reason=failure_reason, failure_resets_at=failure_resets_at,
