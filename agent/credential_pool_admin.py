@@ -76,7 +76,7 @@ class CredentialPoolAdminMixin:
                 return None
             removed = self._entries.pop(index - 1)
             self._entries = [replace(e, priority=p) for p, e in enumerate(self._entries)]
-            self._persist(removed_ids=[removed.id], preserve_disk_order=False)
+            self._persist(removed_ids=[removed.id], preserve_disk_order=False, own_list=True)
             if self._current_id == removed.id:
                 self._current_id = None
             return removed
@@ -95,7 +95,7 @@ class CredentialPoolAdminMixin:
             # Apply load-time ordering now so the reported position survives reload.
             _normalize_pool_priorities(self.provider, entries)
             self._entries = sorted(entries, key=lambda e: e.priority)
-            self._persist(preserve_disk_order=False)
+            self._persist(preserve_disk_order=False, own_list=True)
             return self._find(lambda e: e.id == credential_id)
 
     def resolve_target(self, target: Any) -> tuple[Optional[int], Optional[PooledCredential], Optional[str]]:
@@ -184,7 +184,7 @@ class CredentialPoolAdminMixin:
                 self._persisted_token_pairs = auth_mod._token_pairs_by_id(written)
                 self._borrowed_root_ids = set()
             else:
-                self._persist()
+                self._persist(own_list=True)
             # Callers print "Added" on return; a row the store did not keep
             # must fail loudly instead.
             if not any(isinstance(row, dict) and row.get("id") == entry.id
