@@ -142,6 +142,9 @@ class TestNextAvailableAt:
             ],
         )
         assert pool.next_available_at() == now + 3600
+        pool.entries()[1].model_cooldowns = {"a": now + 5400, "b": now + 9000}
+        assert pool.next_available_at(model="a") == now + 5400
+        assert pool.next_available_at(model="b") == now + 7200
 
     def test_available_entry_returns_none(self):
         now = time.time()
