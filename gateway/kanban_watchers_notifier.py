@@ -17,6 +17,8 @@ import weakref
 from typing import Any, Callable, Optional
 
 from agent.i18n import t
+from hermes_cli.auth import get_auth_provider_display_name
+from hermes_cli.kanban_db_respawn_guard import _QUOTA_BACKOFF_REASONS
 
 from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
@@ -45,7 +47,7 @@ def _pin_first():
 # "status" covers dashboard drag-drop and `_set_status_direct()`.
 # ``review_requested`` wakes the origin like a block but is not one;
 # the task is not archived so later review cycles keep notifying.
-TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
+TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested", "rate_limited")
 # Kinds that hand a decision back to the origin, which must take a turn.
 # status/archived/unblocked are bookkeeping.
 _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
@@ -53,7 +55,7 @@ _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "revie
 
 def diagnostic_event(ev) -> bool:
     """Infrastructure attention is distinct from an explicit owner decision."""
-    if ev.kind in {"crashed", "timed_out", "gave_up"}:
+    if ev.kind in {"crashed", "timed_out", "gave_up", "rate_limited"}:
         return True
     if ev.kind in {"blocked", "block_loop_detected"}:
         return (ev.payload or {}).get("kind") != "needs_input"
@@ -546,6 +548,19 @@ def _fmt_timed_out(ev, n) -> tuple:
     return t("gateway.kanban.ping.timed_out", head=n.head, span=span), None, None
 
 
+def _fmt_quota_pause(ev, n) -> tuple:
+    # A later event or an already resumed task supersedes the promised retry.
+    if not n.task or n.task.status not in {"ready", "review"} or ev.id != n.d["cursor"]:
+        return None, None, None
+    # Exit 75 also covers transport failures. Only announce quota holds.
+    if _payload(ev, "failure_reason") not in _QUOTA_BACKOFF_REASONS:
+        return None, None, None
+    provider = _payload(ev, "rate_limit_provider") or _payload(ev, "rate_limit_provider_override")
+    # An account reset is not the task's retry time: another account may be available sooner.
+    return t("gateway.kanban.ping.quota_pause", head=n.head, title=n.title,
+             provider=get_auth_provider_display_name(provider) if provider else "—"), None, None
+
+
 # archived / unblocked are claimed (so the cursor advances past them) but
 # intentionally silent (no formatter), and excluded from _WAKE_KINDS so they
 # never wake the creator.
@@ -558,6 +573,7 @@ _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
     "gave_up": _fmt_gave_up,
     "crashed": lambda ev, n: (t("gateway.kanban.ping.crashed", head=n.head), None, None),
     "timed_out": _fmt_timed_out,
+    "rate_limited": _fmt_quota_pause,
     "status": lambda ev, n: (t("gateway.kanban.ping.status", head=n.head, status=_payload(ev, "status") or ""), None, None),
     "review_requested": _fmt_review_requested,
     "changes_requested": _fmt_changes_requested,
@@ -644,7 +660,14 @@ class _KanbanNotification:
         formatter = _EVENT_FORMATTERS.get(ev.kind)
         if formatter is None:
             return None
-        msg, handoff, review_detail = formatter(ev, self)
+        try:
+            msg, handoff, review_detail = formatter(ev, self)
+        except Exception:
+            if ev.kind != "rate_limited":
+                raise
+            # The whole batch is already claimed; don't lose unrelated completions or wakes.
+            logger.warning("kanban notifier: cannot format quota notice for %s", self.task_id)
+            return None
         if handoff is not None:
             self.wake_handoff = handoff
         if review_detail is not None:
@@ -815,14 +838,24 @@ class _KanbanNotification:
             if ev.id <= self.sub.get("last_ping_event_id", 0):
                 continue
             try:
-                if await self._send_event(ev, msg) is False:
+                advisory = ev.kind == "rate_limited"
+                if not advisory and await self._send_event(ev, msg) is False:
                     continue
+                # Consume an advisory before trying it: an earlier refused wake
+                # can rewind the batch, but must not replay this optional ping.
                 await _to_thread_process_service(partial(
                     self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", self.sub,
                     event_id=ev.id,
                 ))
-                self.clear_failures()
+                if advisory:
+                    await self._send_event(ev, msg)
+                else:
+                    self.clear_failures()
             except Exception as exc:
+                if ev.kind == "rate_limited":
+                    # Never rewind or spend a result retry on an optional ping.
+                    logger.warning("kanban notifier: skipped quota notice for %s", self.task_id)
+                    continue
                 await self.delivery_failed(
                     "kanban notifier: send failed for %s on %s (attempt %d/%d): %s", (self.task_id, self.platform_str),
                     "kanban notifier: dropping subscription %s on %s after %d consecutive send failures", exc, False,

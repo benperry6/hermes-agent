@@ -315,6 +315,7 @@ gateway:
       timed_out: "⏱ {head} a dépassé {span} et a été arrêtée ; elle sera réessayée automatiquement."
       blocked: "⏸ {head} bloquée{reason}"
       crashed: "✖ {head} — son worker s'est arrêté de façon inattendue ; elle sera réessayée automatiquement."
+      quota_pause: "⏸ {head} · {title} : en pause. {provider} a signalé une limite de quota ou de crédit. Hermès réessaiera automatiquement. La reprise peut avoir lieu avant la remise à zéro du compte."
       status: "🔄 {head} → {status}"
       board_tag: "[{board}] "
       assignee_tag: "@{assignee} "
